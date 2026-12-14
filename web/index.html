@@ -6,15 +6,17 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-title" content="Nghma">
 <title>Nghma</title>
-<link rel="icon" href="/icon.svg">
-<link rel="apple-touch-icon" href="/icon.svg">
-<link rel="stylesheet" href="/style.css">
+<link rel="manifest" href="./manifest.json">
+<link rel="icon" href="./icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png">
+<link rel="stylesheet" href="./style.css">
 </head>
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand"><img src="/icon.svg" alt=""><span>Nghma</span></div>
+    <div class="brand"><img src="./icon.svg" alt=""><span>Nghma</span></div>
     <nav>
       <a data-view="home" class="nav active"><span class="ic">⌂</span><span class="lbl">Accueil</span></a>
       <a data-view="search" class="nav"><span class="ic">⌕</span><span class="lbl">Rechercher</span></a>
@@ -49,7 +51,7 @@
   <footer id="player">
     <button id="collapsePlayer" class="collapse-btn mobile-only" title="Réduire">⌄</button>
     <div class="now" id="nowTap">
-      <img id="npThumb" src="/icon.svg" alt="">
+      <img id="npThumb" src="./icon.svg" alt="">
       <div class="np-text">
         <div id="npTitle" class="ellipsis">Aucun titre</div>
         <div id="npArtist" class="ellipsis muted"></div>
@@ -96,6 +98,11 @@
 </div>
 <div id="toast" class="toast hidden"></div>
 <audio id="audio" preload="auto" playsinline></audio>
-<script src="/app.js"></script>
+<script src="./app.js"></script>
+<script>
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+}
+</script>
 </body>
 </html>

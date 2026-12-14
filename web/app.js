@@ -9,6 +9,7 @@ const view = $("#view");
 const IS_NATIVE = Boolean(
   window.Capacitor && typeof window.Capacitor.isNativePlatform === "function" && window.Capacitor.isNativePlatform()
 );
+const IS_PWA = !IS_NATIVE && location.hostname !== "127.0.0.1" && location.hostname !== "localhost";
 
 /* ============================================================ Moteur iOS autonome (Capacitor) */
 const IOSBackend = (() => {
@@ -426,6 +427,344 @@ const IOSBackend = (() => {
   return { handleAPI, resolveStream, invalidateStream };
 })();
 
+/* ============================================================ Moteur PWA iPhone (IndexedDB + Sync HTTPS auto) */
+const PWABackend = (() => {
+  const SYNC_TOPIC = "nghma-sync-12767e98ff4393f8";
+  const ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+  const DB_NAME = "nghma_pwa_idb";
+  const downloads = {};
+  const thumbUrls = new Map();
+  let activeAudioBlobUrl = null;
+  let idbPromise = null;
+  let serverBase = "";
+  let serverCheckedAt = 0;
+
+  // Capture ?server=https://... si présent à l'ouverture
+  try {
+    const sp = new URLSearchParams(location.search);
+    const srv = sp.get("server");
+    if (srv && srv.startsWith("http")) {
+      localStorage.setItem("nghma_server", srv.replace(/\/+$/, ""));
+      sp.delete("server");
+      const clean = location.pathname + (sp.toString() ? "?" + sp.toString() : "") + location.hash;
+      history.replaceState(null, "", clean);
+    }
+  } catch { /* */ }
+
+  function openIDB() {
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+        if (!db.objectStoreNames.contains("tracks_audio")) db.createObjectStore("tracks_audio", { keyPath: "id" });
+        if (!db.objectStoreNames.contains("tracks_thumb")) db.createObjectStore("tracks_thumb", { keyPath: "id" });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return idbPromise;
+  }
+
+  async function idbOp(storeName, mode, fn) {
+    const db = await openIDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, mode);
+      const st = tx.objectStore(storeName);
+      const req = fn(st);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  function defaultDB() {
+    return { tracks: {}, playlists: { liked: { name: "Titres likés", tracks: [] } }, recent: [] };
+  }
+
+  async function loadDB() {
+    let db = null;
+    try { db = await idbOp("kv", "readonly", (s) => s.get("db")); } catch { /* */ }
+    if (!db || typeof db !== "object") db = defaultDB();
+    const base = defaultDB();
+    for (const [k, v] of Object.entries(base)) if (!db[k]) db[k] = v;
+    if (!db.playlists.liked) db.playlists.liked = base.playlists.liked;
+    return db;
+  }
+
+  async function saveDB(db) {
+    await idbOp("kv", "readwrite", (s) => s.put(db, "db"));
+  }
+
+  async function probeBase(url) {
+    if (!url) return false;
+    try {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 3200);
+      const r = await fetch(url + "/api/online", { signal: ctl.signal });
+      clearTimeout(t);
+      if (!r.ok) return false;
+      const d = await r.json();
+      return Boolean(d && d.online);
+    } catch { return false; }
+  }
+
+  async function getServerBase(force = false) {
+    if (!navigator.onLine) return "";
+    if (location.hostname.endsWith(".trycloudflare.com") || /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname)) {
+      serverBase = location.origin;
+      return serverBase;
+    }
+    if (!force && serverBase && Date.now() - serverCheckedAt < 45000) return serverBase;
+
+    const saved = localStorage.getItem("nghma_server") || "";
+    if (!force && saved && await probeBase(saved)) {
+      serverBase = saved;
+      serverCheckedAt = Date.now();
+      return serverBase;
+    }
+
+    try {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 4000);
+      const r = await fetch(`https://ntfy.sh/${SYNC_TOPIC}/json?poll=1&since=all`, { signal: ctl.signal });
+      clearTimeout(t);
+      if (r.ok) {
+        const txt = await r.text();
+        const lines = txt.trim().split("\n").reverse();
+        for (const line of lines) {
+          try {
+            const msg = JSON.parse(line);
+            const candidate = String(msg.message || "").trim().replace(/\/+$/, "");
+            if (candidate.startsWith("https://")) {
+              if (await probeBase(candidate)) {
+                serverBase = candidate;
+                serverCheckedAt = Date.now();
+                localStorage.setItem("nghma_server", candidate);
+                return serverBase;
+              }
+              break;
+            }
+          } catch { /* */ }
+        }
+      }
+    } catch { /* hors-ligne */ }
+
+    if (saved && await probeBase(saved)) {
+      serverBase = saved;
+      serverCheckedAt = Date.now();
+      return serverBase;
+    }
+    serverBase = "";
+    return "";
+  }
+
+  async function getLocalAudioUrl(vid) {
+    const rec = await idbOp("tracks_audio", "readonly", (s) => s.get(vid));
+    if (!rec || !rec.buf) return null;
+    if (activeAudioBlobUrl) {
+      try { URL.revokeObjectURL(activeAudioBlobUrl); } catch { /* */ }
+    }
+    activeAudioBlobUrl = URL.createObjectURL(new Blob([rec.buf], { type: rec.mime || "audio/mp4" }));
+    return activeAudioBlobUrl;
+  }
+
+  async function getThumbUrl(vid) {
+    if (thumbUrls.has(vid)) return thumbUrls.get(vid);
+    try {
+      const rec = await idbOp("tracks_thumb", "readonly", (s) => s.get(vid));
+      if (rec && rec.buf) {
+        const u = URL.createObjectURL(new Blob([rec.buf], { type: "image/jpeg" }));
+        thumbUrls.set(vid, u);
+        return u;
+      }
+    } catch { /* */ }
+    return null;
+  }
+
+  async function downloadWorker(vid, meta) {
+    const st = downloads[vid];
+    try {
+      navigator.storage?.persist?.().catch(() => {});
+      const base = await getServerBase();
+      if (!base) throw new Error("Serveur PC hors-ligne");
+
+      const res = await fetch(`${base}/api/audio/${vid}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const total = parseInt(res.headers.get("Content-Length") || "0", 10) || 0;
+      const mime = res.headers.get("Content-Type") || "audio/mp4";
+
+      let audioBuf;
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let got = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          got += value.byteLength;
+          if (total) {
+            st.progress = Math.min(99, Math.round((got * 100) / total));
+            updateStates();
+          }
+        }
+        const merged = new Uint8Array(got);
+        let offset = 0;
+        for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+        audioBuf = merged.buffer;
+      } else {
+        audioBuf = await res.arrayBuffer();
+      }
+
+      if (!audioBuf || audioBuf.byteLength < 1024) throw new Error("Fichier audio incomplet");
+      await idbOp("tracks_audio", "readwrite", (s) => s.put({ id: vid, buf: audioBuf, mime }));
+
+      try {
+        const cr = await fetch(`${base}/api/cover/${vid}`);
+        if (cr.ok) {
+          const tbuf = await cr.arrayBuffer();
+          if (tbuf.byteLength > 200) {
+            await idbOp("tracks_thumb", "readwrite", (s) => s.put({ id: vid, buf: tbuf }));
+          }
+        }
+      } catch { /* pochette optionnelle */ }
+
+      const db = await loadDB();
+      db.tracks[vid] = {
+        id: vid,
+        title: meta.title || "Sans titre",
+        artist: meta.artist || "",
+        duration: meta.duration || 0,
+        thumb: meta.thumb || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+        added: Math.floor(Date.now() / 1000),
+        size: audioBuf.byteLength,
+      };
+      await saveDB(db);
+      st.status = "done";
+      st.progress = 100;
+    } catch (e) {
+      console.error("PWA Download error:", e);
+      st.status = "error";
+      st.error = String(e.message || e).slice(0, 200);
+    }
+  }
+
+  async function handleAPI(path, opts = {}) {
+    const method = (opts.method || "GET").toUpperCase();
+    const body = opts.body ? (typeof opts.body === "string" ? JSON.parse(opts.body) : opts.body) : {};
+    const u = new URL(path, "http://localhost");
+    const p = u.pathname;
+
+    if (method === "GET" && p === "/api/online") {
+      const base = await getServerBase();
+      return { online: Boolean(base) };
+    }
+    if (method === "GET" && p === "/api/search") {
+      const q = (u.searchParams.get("q") || "").trim();
+      if (!q) return { results: [] };
+      const base = await getServerBase();
+      if (!base) throw new Error("Serveur non connecté");
+      const r = await fetch(`${base}/api/search?q=${encodeURIComponent(q)}`);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "Erreur recherche");
+      return d;
+    }
+    if (method === "GET" && p === "/api/library") {
+      const db = await loadDB();
+      const storedKeys = new Set(await idbOp("tracks_audio", "readonly", (s) => s.getAllKeys()));
+      const tracks = [];
+      for (const [vid, t] of Object.entries(db.tracks)) {
+        if (!storedKeys.has(vid)) continue;
+        const copy = { ...t, local: true };
+        const tu = await getThumbUrl(vid);
+        if (tu) copy.thumb_local = tu;
+        tracks.push(copy);
+      }
+      tracks.sort((a, b) => (b.added || 0) - (a.added || 0));
+      return { tracks, playlists: db.playlists, recent: (db.recent || []).slice(0, 30), path: "Mémoire interne iPhone (Hors-ligne)" };
+    }
+    if (method === "GET" && p === "/api/downloads") {
+      return { ...downloads };
+    }
+
+    let m = p.match(/^\/api\/download\/([A-Za-z0-9_-]+)$/);
+    if (method === "POST" && m) {
+      const vid = m[1];
+      const existing = await idbOp("tracks_audio", "readonly", (s) => s.getKey(vid));
+      if (existing) return { status: "done", progress: 100 };
+      if (downloads[vid]?.status === "downloading") return downloads[vid];
+      downloads[vid] = { status: "downloading", progress: 0, title: body.title || vid, error: null };
+      downloadWorker(vid, body);
+      return downloads[vid];
+    }
+
+    if (method === "POST" && p === "/api/recent") {
+      const t = body.track || {};
+      if (!ID_RE.test(t.id || "")) throw new Error("ID invalide");
+      const db = await loadDB();
+      db.recent = [t, ...(db.recent || []).filter((r) => r.id !== t.id)].slice(0, 50);
+      await saveDB(db);
+      return { ok: true };
+    }
+
+    if (method === "POST" && p === "/api/playlists") {
+      const name = String(body.name || "").trim().slice(0, 80) || "Nouvelle playlist";
+      const db = await loadDB();
+      const pid = "pl" + Date.now();
+      db.playlists[pid] = { name, tracks: [] };
+      await saveDB(db);
+      return { id: pid };
+    }
+
+    m = p.match(/^\/api\/playlists\/([A-Za-z0-9_-]+)\/(add|remove|rename)$/);
+    if (method === "POST" && m) {
+      const [, pid, action] = m;
+      const db = await loadDB();
+      const pl = db.playlists[pid];
+      if (!pl) throw new Error("Playlist inconnue");
+      if (action === "rename") {
+        pl.name = String(body.name || pl.name).trim().slice(0, 80);
+      } else {
+        const t = body.track || {};
+        if (!ID_RE.test(t.id || "")) throw new Error("ID invalide");
+        pl.tracks = pl.tracks.filter((x) => x.id !== t.id);
+        if (action === "add") {
+          const { id, title, artist, duration, thumb } = t;
+          pl.tracks.unshift({ id, title, artist, duration, thumb });
+        }
+      }
+      await saveDB(db);
+      return { ok: true, playlist: pl };
+    }
+
+    m = p.match(/^\/api\/library\/([A-Za-z0-9_-]+)$/);
+    if (method === "DELETE" && m) {
+      const vid = m[1];
+      const db = await loadDB();
+      delete db.tracks[vid];
+      await saveDB(db);
+      delete downloads[vid];
+      if (thumbUrls.has(vid)) { URL.revokeObjectURL(thumbUrls.get(vid)); thumbUrls.delete(vid); }
+      try { await idbOp("tracks_audio", "readwrite", (s) => s.delete(vid)); } catch { /* */ }
+      try { await idbOp("tracks_thumb", "readwrite", (s) => s.delete(vid)); } catch { /* */ }
+      return { ok: true };
+    }
+
+    m = p.match(/^\/api\/playlists\/([A-Za-z0-9_-]+)$/);
+    if (method === "DELETE" && m && m[1] !== "liked") {
+      const db = await loadDB();
+      delete db.playlists[m[1]];
+      await saveDB(db);
+      return { ok: true };
+    }
+
+    throw new Error("Route introuvable");
+  }
+
+  return { handleAPI, getServerBase, getLocalAudioUrl };
+})();
+
 /* ============================================================ État & utilitaires */
 const S = {
   lib: { tracks: [], playlists: {}, recent: [] },
@@ -452,10 +791,10 @@ const fmt = (sec) => {
 };
 const isLocal = (t) => !!(t && S.byId[t.id]);
 const thumb = (t) => {
-  if (!t) return "/icon.svg";
+  if (!t) return "./icon.svg";
   const l = S.byId[t.id];
   if (l && l.thumb_local) return l.thumb_local;
-  return S.online && t.thumb ? t.thumb : "/icon.svg";
+  return S.online && t.thumb ? t.thumb : "./icon.svg";
 };
 const slim = (t) => ({ id: t.id, title: t.title, artist: t.artist, duration: t.duration, thumb: t.thumb });
 const liked = () => (S.lib.playlists.liked || { tracks: [] }).tracks;
@@ -464,6 +803,7 @@ const current = () => S.queue[S.qi];
 
 async function api(path, opts = {}) {
   if (IS_NATIVE) return IOSBackend.handleAPI(path, opts);
+  if (IS_PWA) return PWABackend.handleAPI(path, opts);
   const o = { ...opts };
   if (o.body && typeof o.body !== "string") {
     o.body = JSON.stringify(o.body);
@@ -720,6 +1060,18 @@ async function loadCurrent(autoplay, retryFresh = false) {
         if (seq !== loadSeq) return;
         src = stream.url;
       }
+    } else if (IS_PWA) {
+      if (S.byId[t.id]) {
+        const localUrl = await PWABackend.getLocalAudioUrl(t.id);
+        if (seq !== loadSeq) return;
+        if (!localUrl) throw new Error("Fichier local introuvable");
+        src = localUrl;
+      } else {
+        const base = await PWABackend.getServerBase(retryFresh);
+        if (seq !== loadSeq) return;
+        if (!base) throw new Error("Mode hors-ligne");
+        src = `${base}/api/audio/${t.id}`;
+      }
     }
     audio.dataset.retried = retryFresh ? "1" : "0";
     audio.src = src;
@@ -828,8 +1180,8 @@ audio.addEventListener("ended", () => next(true));
 audio.addEventListener("error", () => {
   const t = current();
   if (!audio.src || !t) return;
-  if (IS_NATIVE && !isLocal(t) && audio.dataset.retried !== "1") {
-    IOSBackend.invalidateStream(t.id);
+  if ((IS_NATIVE || IS_PWA) && !isLocal(t) && audio.dataset.retried !== "1") {
+    if (IS_NATIVE) IOSBackend.invalidateStream(t.id);
     loadCurrent(true, true);
     return;
   }
