@@ -2,9 +2,13 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
 <title>Nghma</title>
 <link rel="icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon.svg">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -12,10 +16,11 @@
   <aside id="sidebar">
     <div class="brand"><img src="/icon.svg" alt=""><span>Nghma</span></div>
     <nav>
-      <a data-view="home" class="nav active"><span class="ic">⌂</span>Accueil</a>
-      <a data-view="search" class="nav"><span class="ic">⌕</span>Rechercher</a>
-      <a data-view="library" class="nav"><span class="ic">⬇</span>Téléchargés</a>
-      <a data-view="playlist:liked" class="nav"><span class="ic heart">♥</span>Titres likés</a>
+      <a data-view="home" class="nav active"><span class="ic">⌂</span><span class="lbl">Accueil</span></a>
+      <a data-view="search" class="nav"><span class="ic">⌕</span><span class="lbl">Rechercher</span></a>
+      <a data-view="library" class="nav"><span class="ic">⬇</span><span class="lbl">Téléchargés</span></a>
+      <a data-view="playlist:liked" class="nav"><span class="ic heart">♥</span><span class="lbl">Titres likés</span></a>
+      <a data-view="playlists" class="nav mobile-only"><span class="ic">♫</span><span class="lbl">Playlists</span></a>
     </nav>
     <div class="pl-head">
       <span>Mes playlists</span>
@@ -31,18 +36,27 @@
   </main>
 
   <aside id="queuePanel" class="hidden">
-    <div class="q-head"><h3>File d'attente</h3><button id="clearQueue" class="link">Vider</button></div>
+    <div class="q-head">
+      <h3>File d'attente</h3>
+      <div style="display:flex;gap:12px;align-items:center">
+        <button id="clearQueue" class="link">Vider</button>
+        <button id="closeQueue" class="icon-btn mobile-only" title="Fermer">✕</button>
+      </div>
+    </div>
     <div id="queueList"></div>
   </aside>
 
   <footer id="player">
-    <div class="now">
+    <button id="collapsePlayer" class="collapse-btn mobile-only" title="Réduire">⌄</button>
+    <div class="now" id="nowTap">
       <img id="npThumb" src="/icon.svg" alt="">
       <div class="np-text">
         <div id="npTitle" class="ellipsis">Aucun titre</div>
         <div id="npArtist" class="ellipsis muted"></div>
       </div>
       <button id="npLike" class="icon-btn" title="J'aime">♡</button>
+      <button id="miniPlayBtn" class="icon-btn big mobile-only" title="Lecture">▶</button>
+      <button id="miniNextBtn" class="icon-btn big mobile-only" title="Suivant">⏭</button>
     </div>
     <div class="controls">
       <div class="buttons">
@@ -61,15 +75,27 @@
     <div class="extra">
       <span id="npStatus" class="muted small"></span>
       <button id="queueBtn" class="icon-btn" title="File d'attente">☰</button>
-      <button id="muteBtn" class="icon-btn" title="Muet">🔊</button>
-      <input id="volume" type="range" min="0" max="100" value="80">
+      <button id="muteBtn" class="icon-btn desktop-only" title="Muet">🔊</button>
+      <input id="volume" class="desktop-only" type="range" min="0" max="100" value="80">
     </div>
+    <div class="mini-progress mobile-only"><div id="miniBar"></div></div>
   </footer>
 </div>
 
 <div id="menu" class="menu hidden"></div>
+<div id="modal" class="modal-backdrop hidden">
+  <div class="modal-card">
+    <h3 id="modalTitle"></h3>
+    <input id="modalInput" type="text" class="modal-input">
+    <p id="modalText" class="muted hidden"></p>
+    <div class="modal-actions">
+      <button id="modalCancel" class="btn">Annuler</button>
+      <button id="modalOk" class="btn accent-btn">Valider</button>
+    </div>
+  </div>
+</div>
 <div id="toast" class="toast hidden"></div>
-<audio id="audio" preload="auto"></audio>
+<audio id="audio" preload="auto" playsinline></audio>
 <script src="/app.js"></script>
 </body>
 </html>

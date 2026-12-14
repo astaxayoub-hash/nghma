@@ -1,4 +1,4 @@
-/* Nghma - lecteur de musique façon Spotify, avec écoute hors-ligne */
+/* Nghma - lecteur de musique Desktop (Linux) & iOS (Capacitor), en ligne + hors-ligne */
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -6,22 +6,443 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const audio = $("#audio");
 const view = $("#view");
 
+const IS_NATIVE = Boolean(
+  window.Capacitor && typeof window.Capacitor.isNativePlatform === "function" && window.Capacitor.isNativePlatform()
+);
+
+/* ============================================================ Moteur iOS autonome (Capacitor) */
+const IOSBackend = (() => {
+  const DIR = "LIBRARY_NO_CLOUD";
+  const DB_PATH = "library.json";
+  const ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+  const UA_WEB = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+  const UA_VISION = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+  const UA_IOS_YT = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+  const CHUNK_SIZE = 524288; // 512 Ko par requête Range
+
+  const streamCache = new Map(); // vid -> { exp, url, size, ua }
+  const downloads = {};
+  let dbCache = null;
+  let visitorCache = { val: "", exp: 0 };
+
+  async function getVisitorData(force = false) {
+    if (!force && visitorCache.val && visitorCache.exp > Date.now()) return visitorCache.val;
+    try {
+      const r = await capHttp().request({
+        url: "https://www.youtube.com/youtubei/v1/guide?prettyPrint=false",
+        method: "POST",
+        headers: { "Content-Type": "application/json", "User-Agent": UA_VISION },
+        data: JSON.stringify({
+          context: { client: { clientName: "VISIONOS", clientVersion: "1.02", hl: "fr", gl: "MA" } },
+        }),
+      });
+      const obj = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
+      const vd = obj?.responseContext?.visitorData;
+      if (vd) {
+        visitorCache = { val: vd, exp: Date.now() + 6 * 3600 * 1000 };
+        return vd;
+      }
+    } catch { /* fallback */ }
+    return visitorCache.val || "";
+  }
+
+  const capHttp = () => window.Capacitor.Plugins.CapacitorHttp;
+  const capFS = () => window.Capacitor.Plugins.Filesystem;
+  const toSrc = (uri) => window.Capacitor.convertFileSrc(uri);
+
+  function defaultDB() {
+    return { tracks: {}, playlists: { liked: { name: "Titres likés", tracks: [] } }, recent: [] };
+  }
+
+  async function loadDB() {
+    if (dbCache) return dbCache;
+    let db = null;
+    try {
+      const r = await capFS().readFile({ path: DB_PATH, directory: DIR, encoding: "utf8" });
+      db = JSON.parse(r.data);
+    } catch {
+      try { db = JSON.parse(localStorage.getItem("nghma_db") || "null"); } catch { db = null; }
+    }
+    if (!db || typeof db !== "object") db = defaultDB();
+    const base = defaultDB();
+    for (const [k, v] of Object.entries(base)) if (!db[k]) db[k] = v;
+    if (!db.playlists.liked) db.playlists.liked = base.playlists.liked;
+    dbCache = db;
+    return db;
+  }
+
+  async function saveDB(db) {
+    dbCache = db;
+    const raw = JSON.stringify(db);
+    try { localStorage.setItem("nghma_db", raw); } catch { /* quota */ }
+    try {
+      await capFS().writeFile({ path: DB_PATH, data: raw, directory: DIR, encoding: "utf8", recursive: true });
+    } catch (e) { console.error("saveDB error:", e); }
+  }
+
+  async function fileUriIfExists(path) {
+    try {
+      await capFS().stat({ path, directory: DIR });
+      const { uri } = await capFS().getUri({ path, directory: DIR });
+      return uri;
+    } catch { return null; }
+  }
+
+  async function isOnline() {
+    if (!navigator.onLine) return false;
+    try {
+      const r = await capHttp().request({
+        url: "https://www.youtube.com/generate_204",
+        method: "GET",
+        connectTimeout: 4000,
+        readTimeout: 4000,
+      });
+      return r.status >= 200 && r.status < 400;
+    } catch { return false; }
+  }
+
+  function parseDuration(txt) {
+    if (!txt) return 0;
+    const parts = String(txt).trim().split(":").map((n) => parseInt(n, 10));
+    if (parts.some(Number.isNaN)) return 0;
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return parts[0] || 0;
+  }
+
+  async function search(query) {
+    const r = await capHttp().request({
+      url: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": UA_WEB },
+      data: JSON.stringify({
+        query,
+        context: { client: { clientName: "WEB", clientVersion: "2.20250201.00.00", hl: "fr", gl: "MA" } },
+      }),
+    });
+    const data = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
+    if (data?.responseContext?.visitorData && !visitorCache.val) {
+      visitorCache = { val: data.responseContext.visitorData, exp: Date.now() + 6 * 3600 * 1000 };
+    }
+    const results = [];
+    const seen = new Set();
+
+    function walk(node) {
+      if (!node || typeof node !== "object" || results.length >= 25) return;
+      if (node.videoRenderer) {
+        const vr = node.videoRenderer;
+        const id = vr.videoId;
+        if (!id || !ID_RE.test(id) || seen.has(id)) return;
+        const durTxt = vr.lengthText?.simpleText || "";
+        if (!durTxt) return; // exclut les lives
+        const duration = parseDuration(durTxt);
+        if (!duration || duration > 3600) return;
+        const title = (vr.title?.runs || []).map((x) => x.text || "").join("") || vr.title?.simpleText || "Sans titre";
+        const rawArtist = (vr.ownerText?.runs || vr.longBylineText?.runs || []).map((x) => x.text || "").join("");
+        const artist = rawArtist.replace(/\s*-\s*Topic$/i, "");
+        seen.add(id);
+        results.push({
+          id,
+          title,
+          artist,
+          duration,
+          thumb: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+        });
+        return;
+      }
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+      } else {
+        for (const val of Object.values(node)) walk(val);
+      }
+    }
+    walk(data);
+    return results;
+  }
+
+  const PLAYER_CLIENTS = [
+    {
+      id: "101",
+      ua: UA_VISION,
+      client: {
+        clientName: "VISIONOS",
+        clientVersion: "1.02",
+        deviceMake: "Apple",
+        deviceModel: "RealityDevice17,1",
+        userAgent: UA_VISION,
+        osName: "visionOS",
+        osVersion: "26.5.23O471",
+        hl: "fr",
+        gl: "MA",
+      },
+    },
+    {
+      id: "5",
+      ua: UA_IOS_YT,
+      client: {
+        clientName: "IOS",
+        clientVersion: "20.10.4",
+        deviceMake: "Apple",
+        deviceModel: "iPhone16,2",
+        osName: "iPhone",
+        osVersion: "18.3.2.22D82",
+        hl: "fr",
+        gl: "MA",
+      },
+    },
+  ];
+
+  async function resolveStream(vid, forceRefresh = false) {
+    if (!forceRefresh) {
+      const cached = streamCache.get(vid);
+      if (cached && cached.exp > Date.now()) return cached;
+    }
+    const visitorData = await getVisitorData(forceRefresh);
+    let lastReason = "Flux audio indisponible";
+    for (const pc of PLAYER_CLIENTS) {
+      const clientPayload = visitorData ? { ...pc.client, visitorData } : pc.client;
+      const headers = {
+        "Content-Type": "application/json",
+        "User-Agent": pc.ua,
+        "X-YouTube-Client-Name": pc.id,
+        "X-YouTube-Client-Version": pc.client.clientVersion,
+      };
+      if (visitorData) headers["X-Goog-Visitor-Id"] = visitorData;
+      const r = await capHttp().request({
+        url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        method: "POST",
+        headers,
+        data: JSON.stringify({
+          videoId: vid,
+          contentCheckOk: true,
+          racyCheckOk: true,
+          context: { client: clientPayload },
+        }),
+      });
+      const info = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
+      const sd = info?.streamingData || {};
+      const adaptive = (sd.adaptiveFormats || []).filter((f) => (f.mimeType || "").includes("audio/mp4") && f.url);
+      adaptive.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      const best = adaptive[0] || (sd.formats || []).find((f) => f.url);
+      const url = best?.url || sd.hlsManifestUrl;
+      if (url) {
+        const entry = {
+          url,
+          ua: pc.ua,
+          isHls: !best?.url && Boolean(sd.hlsManifestUrl),
+          size: parseInt(best?.contentLength || "0", 10) || 0,
+          exp: Date.now() + 3 * 3600 * 1000,
+        };
+        streamCache.set(vid, entry);
+        return entry;
+      }
+      if (info?.playabilityStatus?.reason) lastReason = info.playabilityStatus.reason;
+    }
+    throw new Error(lastReason);
+  }
+
+  function invalidateStream(vid) {
+    streamCache.delete(vid);
+  }
+
+  async function downloadWorker(vid, meta) {
+    const st = downloads[vid];
+    const audioPath = `tracks/${vid}.m4a`;
+    const thumbPath = `tracks/${vid}.jpg`;
+    try {
+      const stream = await resolveStream(vid, true);
+      if (stream.isHls) throw new Error("Ce flux direct ne peut pas être enregistré hors-ligne");
+      let total = stream.size;
+      let start = 0;
+      let first = true;
+
+      while (true) {
+        const end = total ? Math.min(start + CHUNK_SIZE - 1, total - 1) : start + CHUNK_SIZE - 1;
+        const res = await capHttp().request({
+          url: stream.url,
+          method: "GET",
+          headers: { "User-Agent": stream.ua || UA_VISION, Range: `bytes=${start}-${end}` },
+          responseType: "arraybuffer",
+        });
+        if (res.status >= 400 || !res.data) throw new Error(`HTTP ${res.status}`);
+        if (!total) {
+          const cr = res.headers?.["content-range"] || res.headers?.["Content-Range"] || "";
+          const m = cr.match(/\/(\d+)/);
+          if (m) total = parseInt(m[1], 10);
+        }
+        if (first) {
+          await capFS().writeFile({ path: audioPath, data: res.data, directory: DIR, recursive: true });
+          first = false;
+        } else {
+          await capFS().appendFile({ path: audioPath, data: res.data, directory: DIR });
+        }
+        // Longueur binaire approximative depuis base64
+        const chunkBytes = Math.floor((res.data.length * 3) / 4);
+        start += res.status === 206 ? (end - start + 1) : chunkBytes;
+        if (total) {
+          st.progress = Math.min(99, Math.round((start * 100) / total));
+          updateStates();
+        }
+        if (res.status === 200 || (total && start >= total) || chunkBytes === 0) break;
+      }
+
+      // Pochette JPEG locale pour le mode hors-ligne
+      for (const turl of [`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`, meta.thumb].filter(Boolean)) {
+        try {
+          const tr = await capHttp().request({ url: turl, method: "GET", responseType: "arraybuffer" });
+          if (tr.status === 200 && tr.data) {
+            await capFS().writeFile({ path: thumbPath, data: tr.data, directory: DIR, recursive: true });
+            break;
+          }
+        } catch { /* ignore */ }
+      }
+
+      const stat = await capFS().stat({ path: audioPath, directory: DIR });
+      const db = await loadDB();
+      db.tracks[vid] = {
+        id: vid,
+        title: meta.title || "Sans titre",
+        artist: meta.artist || "",
+        duration: meta.duration || 0,
+        thumb: meta.thumb || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+        file: `${vid}.m4a`,
+        added: Math.floor(Date.now() / 1000),
+        size: stat.size || total || 0,
+      };
+      await saveDB(db);
+      st.status = "done";
+      st.progress = 100;
+    } catch (e) {
+      console.error("Download error:", e);
+      st.status = "error";
+      st.error = String(e.message || e).slice(0, 200);
+      try { await capFS().deleteFile({ path: audioPath, directory: DIR }); } catch { /* */ }
+    }
+  }
+
+  async function handleAPI(path, opts = {}) {
+    const method = (opts.method || "GET").toUpperCase();
+    const body = opts.body ? (typeof opts.body === "string" ? JSON.parse(opts.body) : opts.body) : {};
+    const u = new URL(path, "http://localhost");
+    const p = u.pathname;
+
+    if (method === "GET" && p === "/api/online") {
+      return { online: await isOnline() };
+    }
+    if (method === "GET" && p === "/api/search") {
+      const q = (u.searchParams.get("q") || "").trim();
+      return { results: q ? await search(q) : [] };
+    }
+    if (method === "GET" && p === "/api/library") {
+      const db = await loadDB();
+      const tracks = [];
+      for (const [vid, t] of Object.entries(db.tracks)) {
+        const aUri = await fileUriIfExists(`tracks/${vid}.m4a`);
+        if (!aUri) continue;
+        const copy = { ...t, local: true, audio_local: toSrc(aUri) };
+        const tUri = await fileUriIfExists(`tracks/${vid}.jpg`);
+        if (tUri) copy.thumb_local = toSrc(tUri);
+        tracks.push(copy);
+      }
+      tracks.sort((a, b) => (b.added || 0) - (a.added || 0));
+      return { tracks, playlists: db.playlists, recent: (db.recent || []).slice(0, 30), path: "Stockage interne iPhone (Nghma)" };
+    }
+    if (method === "GET" && p === "/api/downloads") {
+      return { ...downloads };
+    }
+
+    let m = p.match(/^\/api\/download\/([A-Za-z0-9_-]+)$/);
+    if (method === "POST" && m) {
+      const vid = m[1];
+      if (await fileUriIfExists(`tracks/${vid}.m4a`)) return { status: "done", progress: 100 };
+      if (downloads[vid]?.status === "downloading") return downloads[vid];
+      downloads[vid] = { status: "downloading", progress: 0, title: body.title || vid, error: null };
+      downloadWorker(vid, body);
+      return downloads[vid];
+    }
+
+    if (method === "POST" && p === "/api/recent") {
+      const t = body.track || {};
+      if (!ID_RE.test(t.id || "")) throw new Error("ID invalide");
+      const db = await loadDB();
+      db.recent = [t, ...(db.recent || []).filter((r) => r.id !== t.id)].slice(0, 50);
+      await saveDB(db);
+      return { ok: true };
+    }
+
+    if (method === "POST" && p === "/api/playlists") {
+      const name = String(body.name || "").trim().slice(0, 80) || "Nouvelle playlist";
+      const db = await loadDB();
+      const pid = "pl" + Date.now();
+      db.playlists[pid] = { name, tracks: [] };
+      await saveDB(db);
+      return { id: pid };
+    }
+
+    m = p.match(/^\/api\/playlists\/([A-Za-z0-9_-]+)\/(add|remove|rename)$/);
+    if (method === "POST" && m) {
+      const [, pid, action] = m;
+      const db = await loadDB();
+      const pl = db.playlists[pid];
+      if (!pl) throw new Error("Playlist inconnue");
+      if (action === "rename") {
+        pl.name = String(body.name || pl.name).trim().slice(0, 80);
+      } else {
+        const t = body.track || {};
+        if (!ID_RE.test(t.id || "")) throw new Error("ID invalide");
+        pl.tracks = pl.tracks.filter((x) => x.id !== t.id);
+        if (action === "add") {
+          const { id, title, artist, duration, thumb } = t;
+          pl.tracks.unshift({ id, title, artist, duration, thumb });
+        }
+      }
+      await saveDB(db);
+      return { ok: true, playlist: pl };
+    }
+
+    m = p.match(/^\/api\/library\/([A-Za-z0-9_-]+)$/);
+    if (method === "DELETE" && m) {
+      const vid = m[1];
+      const db = await loadDB();
+      delete db.tracks[vid];
+      await saveDB(db);
+      delete downloads[vid];
+      try { await capFS().deleteFile({ path: `tracks/${vid}.m4a`, directory: DIR }); } catch { /* */ }
+      try { await capFS().deleteFile({ path: `tracks/${vid}.jpg`, directory: DIR }); } catch { /* */ }
+      return { ok: true };
+    }
+
+    m = p.match(/^\/api\/playlists\/([A-Za-z0-9_-]+)$/);
+    if (method === "DELETE" && m && m[1] !== "liked") {
+      const db = await loadDB();
+      delete db.playlists[m[1]];
+      await saveDB(db);
+      return { ok: true };
+    }
+
+    throw new Error("Route introuvable");
+  }
+
+  return { handleAPI, resolveStream, invalidateStream };
+})();
+
+/* ============================================================ État & utilitaires */
 const S = {
   lib: { tracks: [], playlists: {}, recent: [] },
-  byId: {},              // titres téléchargés
+  byId: {},
   downloads: {},
   online: navigator.onLine,
   queue: [], orig: [], qi: -1,
   shuffle: localStorage.getItem("shuffle") === "1",
-  repeat: localStorage.getItem("repeat") || "off",   // off | all | one
+  repeat: localStorage.getItem("repeat") || "off",
   view: "home",
   search: { q: "", results: [], loading: false },
-  lists: {},             // listes affichées (pour délégation d'événements)
+  lists: {},
   errors: 0,
   autoDL: localStorage.getItem("autoDL") !== "0",
 };
 
-/* ------------------------------------------------------------ utilitaires */
+const isMobile = () => window.innerWidth <= 768;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = (sec) => {
@@ -42,6 +463,7 @@ const isLiked = (id) => liked().some((t) => t.id === id);
 const current = () => S.queue[S.qi];
 
 async function api(path, opts = {}) {
+  if (IS_NATIVE) return IOSBackend.handleAPI(path, opts);
   const o = { ...opts };
   if (o.body && typeof o.body !== "string") {
     o.body = JSON.stringify(o.body);
@@ -60,6 +482,42 @@ function toast(msg, err = false) {
   t.className = "toast" + (err ? " err" : "");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.add("hidden"), 3200);
+}
+
+/* ------------------------------------------------------------ modales (compatible iOS WKWebView) */
+function openModal({ title, initial = "", placeholder = "", confirmText = null }) {
+  return new Promise((resolve) => {
+    const box = $("#modal");
+    const inp = $("#modalInput");
+    const txt = $("#modalText");
+    $("#modalTitle").textContent = title;
+    if (confirmText) {
+      inp.classList.add("hidden");
+      txt.textContent = confirmText;
+      txt.classList.remove("hidden");
+    } else {
+      txt.classList.add("hidden");
+      inp.classList.remove("hidden");
+      inp.value = initial;
+      inp.placeholder = placeholder;
+    }
+    box.classList.remove("hidden");
+    if (!confirmText) setTimeout(() => inp.focus(), 50);
+
+    const done = (val) => {
+      box.classList.add("hidden");
+      $("#modalOk").onclick = null;
+      $("#modalCancel").onclick = null;
+      inp.onkeydown = null;
+      resolve(val);
+    };
+    $("#modalOk").onclick = () => done(confirmText ? true : inp.value);
+    $("#modalCancel").onclick = () => done(null);
+    inp.onkeydown = (e) => {
+      if (e.key === "Enter") done(inp.value);
+      if (e.key === "Escape") done(null);
+    };
+  });
 }
 
 /* ------------------------------------------------------------ données */
@@ -102,24 +560,25 @@ function pollDownloads() {
   if (dlTimer) return;
   dlTimer = setInterval(async () => {
     try {
-      const prev = S.downloads;
-      S.downloads = await api("/api/downloads");
+      const prev = { ...S.downloads };
+      const cur = await api("/api/downloads");
+      S.downloads = JSON.parse(JSON.stringify(cur));
       let finished = false;
       for (const [id, d] of Object.entries(S.downloads)) {
         const was = prev[id] && prev[id].status;
-        if (d.status === "done" && was === "downloading") finished = true;
+        if (d.status === "done" && was !== "done") finished = true;
         if (d.status === "error" && was === "downloading") toast(`Échec : ${d.title}`, true);
       }
       if (finished) {
         await loadLibrary();
-        if (S.view === "library" || S.view === "home") render();
+        if (S.view === "library" || S.view === "home" || S.view.startsWith("playlist:")) render();
       }
       updateStates();
       if (!Object.values(S.downloads).some((d) => d.status === "downloading")) {
         clearInterval(dlTimer); dlTimer = null;
       }
-    } catch { /* serveur occupé */ }
-  }, 1000);
+    } catch { /* occupé */ }
+  }, 900);
 }
 
 function dlButtonHTML(id) {
@@ -167,7 +626,7 @@ async function addToPlaylist(pid, t) {
 }
 
 async function createPlaylist(withTrack) {
-  const name = prompt("Nom de la playlist :", "Ma playlist");
+  const name = await openModal({ title: "Nouvelle playlist", initial: "Ma playlist", placeholder: "Nom de la playlist" });
   if (name === null) return;
   const { id } = await api("/api/playlists", { method: "POST", body: { name } });
   if (withTrack) await addToPlaylist(id, withTrack);
@@ -238,22 +697,45 @@ function setRepeat(mode) {
   b.title = { off: "Répéter : non", all: "Répéter : tout", one: "Répéter : ce titre" }[mode];
 }
 
-function loadCurrent(autoplay) {
+let loadSeq = 0;
+async function loadCurrent(autoplay, retryFresh = false) {
   const t = current();
   if (!t) return;
   if (!S.online && !isLocal(t)) {
     toast("Titre non téléchargé – passage au suivant");
     return next(true);
   }
-  audio.src = `/api/audio/${t.id}`;
+  const seq = ++loadSeq;
   updateNowPlaying();
-  if (autoplay) {
-    $("#npStatus").textContent = isLocal(t) ? "" : "Chargement…";
-    audio.play().catch(() => {});
-    api("/api/recent", { method: "POST", body: { track: slim(t) } }).then(() => {
-      if (!S.lib.recent) S.lib.recent = [];
-      S.lib.recent = [slim(t), ...S.lib.recent.filter((r) => r.id !== t.id)];
-    }).catch(() => {});
+  if (autoplay) $("#npStatus").textContent = isLocal(t) ? "" : "Chargement…";
+
+  try {
+    let src = `/api/audio/${t.id}`;
+    if (IS_NATIVE) {
+      const localTrack = S.byId[t.id];
+      if (localTrack && localTrack.audio_local) {
+        src = localTrack.audio_local;
+      } else {
+        const stream = await IOSBackend.resolveStream(t.id, retryFresh);
+        if (seq !== loadSeq) return;
+        src = stream.url;
+      }
+    }
+    audio.dataset.retried = retryFresh ? "1" : "0";
+    audio.src = src;
+    if (autoplay) {
+      audio.play().catch(() => {});
+      api("/api/recent", { method: "POST", body: { track: slim(t) } }).then(() => {
+        if (!S.lib.recent) S.lib.recent = [];
+        S.lib.recent = [slim(t), ...S.lib.recent.filter((r) => r.id !== t.id)];
+      }).catch(() => {});
+    }
+  } catch (e) {
+    if (seq !== loadSeq) return;
+    $("#npStatus").textContent = "";
+    toast(`Lecture impossible : ${e.message || t.title}`, true);
+    S.errors++;
+    if (S.errors < 4) setTimeout(() => next(true), 1200);
   }
   saveSession();
 }
@@ -298,7 +780,9 @@ function addToQueue(t, nextUp) {
 }
 
 function updatePlayBtn() {
-  $("#playBtn").textContent = audio.paused ? "▶" : "❚❚";
+  const icon = audio.paused ? "▶" : "❚❚";
+  $("#playBtn").textContent = icon;
+  $("#miniPlayBtn").textContent = icon;
 }
 
 function updateNowPlaying() {
@@ -342,10 +826,16 @@ audio.addEventListener("playing", () => { $("#npStatus").textContent = ""; S.err
 audio.addEventListener("waiting", () => { $("#npStatus").textContent = "Chargement…"; });
 audio.addEventListener("ended", () => next(true));
 audio.addEventListener("error", () => {
-  if (!audio.src || !current()) return;
+  const t = current();
+  if (!audio.src || !t) return;
+  if (IS_NATIVE && !isLocal(t) && audio.dataset.retried !== "1") {
+    IOSBackend.invalidateStream(t.id);
+    loadCurrent(true, true);
+    return;
+  }
   S.errors++;
   $("#npStatus").textContent = "";
-  toast(`Lecture impossible : ${current().title}`, true);
+  toast(`Lecture impossible : ${t.title}`, true);
   if (S.errors < 4) setTimeout(() => next(true), 1200);
   else { S.errors = 0; audio.pause(); }
 });
@@ -355,8 +845,10 @@ audio.addEventListener("timeupdate", () => {
   $("#curTime").textContent = fmt(audio.currentTime);
   $("#durTime").textContent = fmt(d);
   const v = d ? (audio.currentTime / d) * 1000 : 0;
+  const pct = (v / 10) + "%";
   seekBar.value = v;
-  seekBar.style.setProperty("--p", v / 10 + "%");
+  seekBar.style.setProperty("--p", pct);
+  $("#miniBar").style.width = pct;
 });
 
 const seekBar = $("#seekBar");
@@ -390,16 +882,30 @@ $("#muteBtn").addEventListener("click", () => {
 });
 
 $("#playBtn").addEventListener("click", togglePlay);
+$("#miniPlayBtn").addEventListener("click", (e) => { e.stopPropagation(); togglePlay(); });
 $("#nextBtn").addEventListener("click", () => next(false));
+$("#miniNextBtn").addEventListener("click", (e) => { e.stopPropagation(); next(false); });
 $("#prevBtn").addEventListener("click", prev);
 $("#shuffleBtn").addEventListener("click", () => setShuffle(!S.shuffle));
 $("#repeatBtn").addEventListener("click", () =>
   setRepeat({ off: "all", all: "one", one: "off" }[S.repeat]));
-$("#npLike").addEventListener("click", () => toggleLike(current()));
+$("#npLike").addEventListener("click", (e) => { e.stopPropagation(); toggleLike(current()); });
+
+// Ouverture / réduction du lecteur plein écran sur iPhone
+$("#nowTap").addEventListener("click", (e) => {
+  if (!isMobile() || e.target.closest("button")) return;
+  if (current()) $("#player").classList.add("expanded");
+});
+$("#collapsePlayer").addEventListener("click", () => $("#player").classList.remove("expanded"));
+
 $("#queueBtn").addEventListener("click", () => {
   $("#queuePanel").classList.toggle("hidden");
   $("#queueBtn").classList.toggle("on");
   renderQueue();
+});
+$("#closeQueue").addEventListener("click", () => {
+  $("#queuePanel").classList.add("hidden");
+  $("#queueBtn").classList.remove("on");
 });
 $("#clearQueue").addEventListener("click", () => {
   const c = current();
@@ -415,6 +921,7 @@ if ("mediaSession" in navigator) {
     ms.setActionHandler("pause", () => audio.pause());
     ms.setActionHandler("nexttrack", () => next(false));
     ms.setActionHandler("previoustrack", prev);
+    ms.setActionHandler("seekto", (d) => { if (d.seekTime != null) audio.currentTime = d.seekTime; });
   } catch { /* non supporté */ }
 }
 
@@ -466,32 +973,32 @@ function cards(list, ctx = {}) {
 }
 
 view.addEventListener("click", (e) => {
-  const actEl = e.target.closest("[data-act]");
   const box = e.target.closest("[data-lid]");
   const row = e.target.closest("[data-i]");
-  if (!actEl || !box || !row || !S.lists[box.dataset.lid]) return;
+  if (!box || !row || !S.lists[box.dataset.lid]) return;
   const { list, ctx } = S.lists[box.dataset.lid];
   const i = +row.dataset.i;
   const t = list[i];
-  const act = actEl.dataset.act;
+  const actEl = e.target.closest("[data-act]");
+  const act = actEl ? actEl.dataset.act : (isMobile() && row.classList.contains("tr") ? "play" : null);
+  if (!act) return;
   if (act === "play") {
     if (ctx.single) playList([t], 0); else playList(list, i);
   } else if (act === "like") toggleLike(t);
   else if (act === "dl") download(t);
-  else if (act === "dlmenu") openMenu(e, t, ctx);
-  else if (act === "more") openMenu(e, t, ctx);
+  else if (act === "dlmenu" || act === "more") openMenu(e, t, ctx);
 });
 view.addEventListener("dblclick", (e) => {
   const row = e.target.closest(".tr[data-i]");
   const box = e.target.closest("[data-lid]");
-  if (!row || !box || e.target.closest("button")) return;
+  if (!row || !box || e.target.closest("button") || !S.lists[box.dataset.lid]) return;
   const { list } = S.lists[box.dataset.lid];
   playList(list, +row.dataset.i);
 });
 view.addEventListener("contextmenu", (e) => {
   const row = e.target.closest("[data-i]");
   const box = e.target.closest("[data-lid]");
-  if (!row || !box) return;
+  if (!row || !box || !S.lists[box.dataset.lid]) return;
   e.preventDefault();
   const { list, ctx } = S.lists[box.dataset.lid];
   openMenu(e, list[+row.dataset.i], ctx);
@@ -524,9 +1031,11 @@ function openMenu(e, t, ctx = {}) {
     menu.appendChild(b);
   });
   menu.classList.remove("hidden");
-  const r = menu.getBoundingClientRect();
-  menu.style.left = Math.min(e.clientX, innerWidth - r.width - 8) + "px";
-  menu.style.top = Math.min(e.clientY, innerHeight - r.height - 8) + "px";
+  if (!isMobile()) {
+    const r = menu.getBoundingClientRect();
+    menu.style.left = Math.min(e.clientX, innerWidth - r.width - 8) + "px";
+    menu.style.top = Math.min(e.clientY, innerHeight - r.height - 8) + "px";
+  }
 }
 function closeMenu() { menu.classList.add("hidden"); }
 document.addEventListener("click", (e) => { if (!menu.contains(e.target)) closeMenu(); });
@@ -580,6 +1089,7 @@ const GENRES = [
 
 function go(v) {
   S.view = v;
+  $("#player").classList.remove("expanded");
   $$("#sidebar [data-view]").forEach((a) => a.classList.toggle("active", a.dataset.view === v));
   render();
   $("#main").scrollTop = 0;
@@ -595,6 +1105,7 @@ function render() {
   if (v === "home") return renderHome();
   if (v === "search") return renderSearch();
   if (v === "library") return renderLibrary();
+  if (v === "playlists") return renderPlaylistsPage();
   if (v.startsWith("playlist:")) return renderPlaylist(v.slice(9));
 }
 
@@ -604,7 +1115,7 @@ function renderHome() {
   const dl = S.lib.tracks.slice(0, 12);
   view.innerHTML = `
     ${S.online ? `<div class="searchbox" style="margin-bottom:8px"><span>⌕</span>
-      <input id="homeSearch" placeholder="Que voulez-vous écouter ?"></div>` : ""}
+      <input id="homeSearch" type="search" enterkeyhint="search" placeholder="Que voulez-vous écouter ?"></div>` : ""}
     ${recent.length ? `<h2>Écoutés récemment</h2>${cards(recent)}` : ""}
     ${dl.length ? `<h2>Disponibles hors-ligne</h2>${cards(dl)}` : ""}
     ${S.online ? `<h2>Parcourir</h2><div class="genres">${GENRES.map(([n, , c], i) =>
@@ -612,7 +1123,7 @@ function renderHome() {
     ${!recent.length && !dl.length && !S.online ? `<div class="empty">Vous êtes hors-ligne et rien n'est encore téléchargé.<br>Connectez-vous pour rechercher et télécharger des titres.</div>` : ""}`;
   const hs = $("#homeSearch");
   if (hs) hs.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && hs.value.trim()) { S.search.q = hs.value.trim(); go("search"); doSearch(); }
+    if (e.key === "Enter" && hs.value.trim()) { S.search.q = hs.value.trim(); hs.blur(); go("search"); doSearch(); }
   });
   $$(".genre", view).forEach((g) => g.addEventListener("click", () => {
     S.search.q = GENRES[+g.dataset.g][1]; go("search"); doSearch();
@@ -622,14 +1133,14 @@ function renderHome() {
 function renderSearch() {
   view.innerHTML = `
     <div class="searchbox"><span>⌕</span>
-      <input id="q" placeholder="Artistes, titres…" value="${esc(S.search.q)}" ${S.online ? "" : "disabled"}></div>
+      <input id="q" type="search" enterkeyhint="search" placeholder="Artistes, titres…" value="${esc(S.search.q)}" ${S.online ? "" : "disabled"}></div>
     <div class="chips">${GENRES.slice(0, 8).map(([n, q]) =>
       `<button class="chip" data-q="${esc(q)}">${esc(n)}</button>`).join("")}</div>
     <div id="results"></div>`;
   const q = $("#q");
-  q.focus();
+  if (!isMobile() || !S.search.q) q.focus();
   q.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { S.search.q = q.value.trim(); doSearch(); }
+    if (e.key === "Enter") { S.search.q = q.value.trim(); q.blur(); doSearch(); }
   });
   $$(".chip", view).forEach((c) => c.addEventListener("click", () => {
     S.search.q = c.dataset.q; q.value = c.dataset.q; doSearch();
@@ -681,15 +1192,32 @@ function renderLibrary() {
       <button class="btn-play" id="playAll" title="Tout lire">▶</button>
       <button class="icon-btn big ${S.shuffle ? "on" : ""}" id="shufAll" title="Lecture aléatoire">⤮</button>
       <label class="muted small" style="margin-left:auto;display:flex;gap:6px;align-items:center;cursor:pointer">
-        <input type="checkbox" id="autoDL" ${S.autoDL ? "checked" : ""}> Télécharger automatiquement les titres likés</label>
+        <input type="checkbox" id="autoDL" ${S.autoDL ? "checked" : ""}> Télécharger auto. les likés</label>
     </div>
-    ${trackList(tr, { empty: "Aucun titre téléchargé. Cliquez sur ⤓ à côté d'un titre pour l'écouter hors-ligne." })}
-    <p class="muted small" style="margin-top:24px">Dossier : ${esc(S.lib.path || "")}</p>`;
+    ${trackList(tr, { empty: "Aucun titre téléchargé. Appuyez sur ⤓ à côté d'un titre pour l'écouter hors-ligne." })}
+    <p class="muted small" style="margin-top:24px">Stockage : ${esc(S.lib.path || "")}</p>`;
   $("#playAll").onclick = () => tr.length && playList(tr, 0, false);
   $("#shufAll").onclick = () => tr.length && playList(tr, Math.floor(Math.random() * tr.length), true);
   $("#autoDL").onchange = (e) => {
     S.autoDL = e.target.checked; localStorage.setItem("autoDL", S.autoDL ? "1" : "0");
   };
+}
+
+function renderPlaylistsPage() {
+  const pls = Object.entries(S.lib.playlists || {}).filter(([id]) => id !== "liked");
+  view.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px">
+      <h1 style="margin:0">Mes playlists</h1>
+      <button class="btn accent-btn" id="mobNewPl">＋ Créer</button>
+    </div>
+    ${pls.length ? `<div class="cards">${pls.map(([id, p]) => `
+      <div class="card" data-pl="${esc(id)}">
+        <div style="width:100%;aspect-ratio:1;border-radius:6px;background:linear-gradient(135deg,#333,#666);display:grid;place-items:center;font-size:44px">♫</div>
+        <div class="t ellipsis">${esc(p.name)}</div>
+        <div class="a">${p.tracks.length} titre(s)</div>
+      </div>`).join("")}</div>` : `<div class="empty">Aucune playlist personnalisée.<br>Appuyez sur « ＋ Créer » pour commencer.</div>`}`;
+  $("#mobNewPl").onclick = () => createPlaylist();
+  $$("[data-pl]", view).forEach((el) => el.addEventListener("click", () => go("playlist:" + el.dataset.pl)));
 }
 
 function renderPlaylist(pid) {
@@ -715,16 +1243,17 @@ function renderPlaylist(pid) {
   if (dl) dl.onclick = () => { tr.filter((t) => !isLocal(t)).forEach((t) => download(t, true)); toast(`${missing} téléchargement(s) lancé(s)`); };
   const rn = $("#plRename");
   if (rn) rn.onclick = async () => {
-    const name = prompt("Nouveau nom :", p.name);
+    const name = await openModal({ title: "Renommer la playlist", initial: p.name });
     if (!name) return;
     await api(`/api/playlists/${pid}/rename`, { method: "POST", body: { name } });
     await loadLibrary(); render();
   };
   const del = $("#plDel");
   if (del) del.onclick = async () => {
-    if (!confirm(`Supprimer la playlist « ${p.name} » ?`)) return;
+    const ok = await openModal({ title: "Supprimer la playlist", confirmText: `Supprimer « ${p.name} » ?` });
+    if (!ok) return;
     await api(`/api/playlists/${pid}`, { method: "DELETE" });
-    await loadLibrary(); go("home");
+    await loadLibrary(); go(isMobile() ? "playlists" : "home");
   };
 }
 
