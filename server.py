@@ -236,6 +236,18 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # silencieux
         pass
 
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS, HEAD")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+        self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
+        super().end_headers()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     # -- helpers
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -353,8 +365,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             u = urllib.parse.urlparse(self.path)
             p, q = u.path, urllib.parse.parse_qs(u.query)
-            if p == "/" or p.startswith("/web/") or p in ("/app.js", "/style.css", "/icon.svg"):
-                rel = "index.html" if p == "/" else p.split("/")[-1]
+            if not p.startswith("/api/"):
+                rel = "index.html" if p in ("/", "/index.html") else p.lstrip("/").split("/")[-1]
                 f = os.path.join(WEB_DIR, rel)
                 if os.path.isfile(f):
                     return self._send_file(f, cache=False)
@@ -379,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "path": DATA_DIR})
             if p == "/api/downloads":
                 return self._json(_downloads)
-            m = re.match(r"^/api/(audio|thumb)/([A-Za-z0-9_-]+)$", p)
+            m = re.match(r"^/api/(audio|thumb|cover)/([A-Za-z0-9_-]+)$", p)
             if m:
                 kind, vid = m.groups()
                 if not ID_RE.match(vid):
@@ -387,6 +399,19 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "thumb":
                     f = os.path.join(TRACKS_DIR, vid + ".jpg")
                     return self._send_file(f, "image/jpeg") if os.path.exists(f) else self._err("", 404)
+                if kind == "cover":
+                    f = os.path.join(TRACKS_DIR, vid + ".jpg")
+                    if os.path.exists(f):
+                        return self._send_file(f, "image/jpeg")
+                    req = urllib.request.Request(f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg", headers={"User-Agent": UA})
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        data = r.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 local = local_audio_path(vid)
                 if local:
                     return self._send_file(local)
