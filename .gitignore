@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 webdata/
+node_modules/
+ios/
+build/
+DerivedData/

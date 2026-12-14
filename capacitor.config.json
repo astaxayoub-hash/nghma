@@ -1,0 +1,11 @@
+{
+  "appId": "com.ayoub.nghma",
+  "appName": "Nghma",
+  "webDir": "web",
+  "backgroundColor": "#000000",
+  "ios": {
+    "contentInset": "never",
+    "backgroundColor": "#000000",
+    "allowsLinkPreview": false
+  }
+}

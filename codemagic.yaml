@@ -1,0 +1,49 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Nghma iOS (Unsigned IPA)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      node: 22
+      xcode: latest
+    scripts:
+      - name: Install dependencies & configure iOS Xcode project
+        script: |
+          npm ci
+          node ios-assets/setup-ios.mjs
+
+      - name: Resolve Swift Package Manager dependencies
+        script: |
+          xcodebuild -resolvePackageDependencies \
+            -project ios/App/App.xcodeproj \
+            -scheme App
+
+      - name: Build Unsigned iOS App
+        script: |
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/derived \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build
+
+      - name: Package Nghma.ipa
+        script: |
+          APP_PATH="build/derived/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Erreur : $APP_PATH introuvable"
+            exit 1
+          fi
+          rm -rf build/Payload build/ipa
+          mkdir -p build/Payload build/ipa
+          cp -R "$APP_PATH" build/Payload/App.app
+          cd build
+          zip -qry ipa/Nghma.ipa Payload
+
+    artifacts:
+      - build/ipa/*.ipa
