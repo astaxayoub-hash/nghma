@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#000000">
 <meta name="apple-mobile-web-app-title" content="Nghma">
+<meta name="theme-color" content="#000000">
 <title>Nghma</title>
 <link rel="manifest" href="./manifest.json">
 <link rel="icon" href="./icon.svg">
@@ -16,26 +16,57 @@
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand"><img src="./icon.svg" alt=""><span>Nghma</span></div>
+    <div class="brand">
+      <img src="./icon.svg" alt="">
+      <span>Nghma</span>
+      <span class="badge-pro">PRO</span>
+    </div>
     <nav>
-      <a data-view="home" class="nav active"><span class="ic">⌂</span><span class="lbl">Accueil</span></a>
-      <a data-view="search" class="nav"><span class="ic">⌕</span><span class="lbl">Rechercher</span></a>
-      <a data-view="library" class="nav"><span class="ic">⬇</span><span class="lbl">Téléchargés</span></a>
-      <a data-view="playlist:liked" class="nav"><span class="ic heart">♥</span><span class="lbl">Titres likés</span></a>
-      <a data-view="playlists" class="nav mobile-only"><span class="ic">♫</span><span class="lbl">Playlists</span></a>
+      <a data-view="home" class="nav active">
+        <span class="ic"><svg viewBox="0 0 24 24"><path d="M12 3.2 3 10.5V21h6v-6h6v6h6V10.5L12 3.2z"/></svg></span>
+        <span class="lbl">Accueil</span>
+      </a>
+      <a data-view="search" class="nav">
+        <span class="ic"><svg viewBox="0 0 24 24"><path d="M10.5 3a7.5 7.5 0 1 0 4.75 13.3l4.72 4.73 1.42-1.42-4.73-4.72A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z"/></svg></span>
+        <span class="lbl">Rechercher</span>
+      </a>
+      <a data-view="library" class="nav">
+        <span class="ic"><svg viewBox="0 0 24 24"><path d="M12 3v10.59l3.3-3.3 1.4 1.42L12 17.41l-4.7-4.7 1.4-1.42 3.3 3.3V3h2zM4 19h16v2H4v-2z"/></svg></span>
+        <span class="lbl">Téléchargés</span>
+      </a>
+      <a data-view="playlist:liked" class="nav">
+        <span class="ic heart"><svg viewBox="0 0 24 24"><path d="M12 21.35 10.55 20C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09A6 6 0 0 1 16.5 3C19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></span>
+        <span class="lbl">Likés</span>
+      </a>
+      <a data-view="playlists" class="nav mobile-only">
+        <span class="ic"><svg viewBox="0 0 24 24"><path d="M4 6h12v2H4V6zm0 4h12v2H4v-2zm0 4h8v2H4v-2zm14-4v6.18A3 3 0 1 0 20 19v-7h3v-2h-5z"/></svg></span>
+        <span class="lbl">Playlists</span>
+      </a>
     </nav>
     <div class="pl-head">
       <span>Mes playlists</span>
-      <button id="newPlaylist" title="Créer une playlist">＋</button>
+      <div style="display:flex;gap:4px">
+        <button id="importPlaylistBtn" title="Importer une playlist YouTube">🔗</button>
+        <button id="newPlaylist" title="Créer une playlist">＋</button>
+      </div>
     </div>
     <div id="playlists"></div>
     <div id="netStatus" class="net"></div>
   </aside>
 
   <main id="main">
-    <div id="offlineBanner" class="banner hidden">Mode hors-ligne : seuls les titres téléchargés sont disponibles.</div>
+    <div id="ambientTop" class="ambient-top"></div>
+    <div id="offlineBanner" class="banner hidden">Mode hors-ligne : écoute de vos titres téléchargés.</div>
     <section id="view"></section>
   </main>
+
+  <aside id="lyricsPanel" class="hidden">
+    <div class="q-head">
+      <h3>🎤 Paroles</h3>
+      <button id="closeLyrics" class="icon-btn" title="Fermer">✕</button>
+    </div>
+    <div id="lyricsBody" class="lyrics-body"></div>
+  </aside>
 
   <aside id="queuePanel" class="hidden">
     <div class="q-head">
@@ -49,17 +80,29 @@
   </aside>
 
   <footer id="player">
-    <button id="collapsePlayer" class="collapse-btn mobile-only" title="Réduire">⌄</button>
+    <div id="playerGlow" class="player-glow"></div>
+    <div class="player-top-bar mobile-only">
+      <button id="collapsePlayer" class="collapse-btn" title="Réduire">⌄</button>
+      <span class="now-playing-pill">EN LECTURE</span>
+      <div style="display:flex;gap:4px">
+        <button id="mobLyricsBtn" class="icon-btn" title="Paroles">🎤</button>
+        <button id="mobSleepBtn" class="icon-btn" title="Minuterie de veille">🌙</button>
+      </div>
+    </div>
+
     <div class="now" id="nowTap">
-      <img id="npThumb" src="./icon.svg" alt="">
+      <div class="art-wrap" id="artWrap">
+        <img id="npThumb" src="./icon.svg" alt="">
+      </div>
       <div class="np-text">
         <div id="npTitle" class="ellipsis">Aucun titre</div>
-        <div id="npArtist" class="ellipsis muted"></div>
+        <div id="npArtist" class="ellipsis muted">Choisissez une chanson</div>
       </div>
       <button id="npLike" class="icon-btn" title="J'aime">♡</button>
-      <button id="miniPlayBtn" class="icon-btn big mobile-only" title="Lecture">▶</button>
+      <button id="miniPlayBtn" class="icon-btn mini-play mobile-only" title="Lecture">▶</button>
       <button id="miniNextBtn" class="icon-btn big mobile-only" title="Suivant">⏭</button>
     </div>
+
     <div class="controls">
       <div class="buttons">
         <button id="shuffleBtn" class="icon-btn" title="Aléatoire">⤮</button>
@@ -74,8 +117,13 @@
         <span id="durTime">0:00</span>
       </div>
     </div>
+
     <div class="extra">
-      <span id="npStatus" class="muted small"></span>
+      <span id="npStatus" class="status-pill hidden"></span>
+      <button id="autoplayBtn" class="pill-toggle on" title="Radio infinie : enchaîne automatiquement des titres similaires">∞ Auto</button>
+      <button id="speedBtn" class="pill-toggle" title="Vitesse / Slowed / Nightcore">1×</button>
+      <button id="lyricsBtn" class="icon-btn" title="Paroles synchronisées (Karaoké)">🎤</button>
+      <button id="sleepBtn" class="icon-btn desktop-only" title="Minuterie de veille">🌙</button>
       <button id="queueBtn" class="icon-btn" title="File d'attente">☰</button>
       <button id="muteBtn" class="icon-btn desktop-only" title="Muet">🔊</button>
       <input id="volume" class="desktop-only" type="range" min="0" max="100" value="80">
