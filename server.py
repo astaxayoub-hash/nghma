@@ -29,6 +29,24 @@ _db_lock = threading.Lock()
 _stream_cache = {}          # id -> (expires_at, url, headers, ext)
 _stream_lock = threading.Lock()
 _downloads = {}             # id -> {"status","progress","title","error"}
+_dl_sem = threading.Semaphore(2)
+
+
+def extract_playlist_url(url_str, limit=60):
+    opts = {"quiet": True, "skip_download": True, "extract_flat": True, "playlistend": limit}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url_str, download=False)
+    title = (info.get("title") or "Playlist importée").strip()[:80]
+    entries = info.get("entries") or ([info] if info.get("id") else [])
+    tracks = []
+    for e in entries:
+        if not e or not e.get("id") or not ID_RE.match(e["id"]):
+            continue
+        dur = e.get("duration") or 0
+        if dur and dur > 60 * 60:
+            continue
+        tracks.append(_entry_to_track(e))
+    return title, tracks
 
 
 # ----------------------------------------------------------------- base de donnees
@@ -160,14 +178,15 @@ def _download_worker(vid, meta):
             st["progress"] = 100
 
     try:
-        opts = {
-            "quiet": True, "noprogress": True, "format": AUDIO_FORMAT, "noplaylist": True,
-            "outtmpl": os.path.join(TRACKS_DIR, "%(id)s.%(ext)s"),
-            "progress_hooks": [hook], "retries": 5, "fragment_retries": 5,
-            "continuedl": True, "overwrites": False,
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
+        with _dl_sem:
+            opts = {
+                "quiet": True, "noprogress": True, "format": AUDIO_FORMAT, "noplaylist": True,
+                "outtmpl": os.path.join(TRACKS_DIR, "%(id)s.%(ext)s"),
+                "progress_hooks": [hook], "retries": 5, "fragment_retries": 5,
+                "continuedl": True, "overwrites": False,
+            }
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
         path = local_audio_path(vid)
         if not path:
             raise RuntimeError("Fichier introuvable après téléchargement")
@@ -321,7 +340,7 @@ class Handler(BaseHTTPRequestHandler):
         h["Range"] = rng or "bytes=0-"
         req = urllib.request.Request(url, headers=h)
         try:
-            resp = urllib.request.urlopen(req, timeout=20)
+            resp = urllib.request.urlopen(req, timeout=120)
         except urllib.error.HTTPError as e:
             if e.code == 416:
                 self.send_response(416)
@@ -449,6 +468,18 @@ class Handler(BaseHTTPRequestHandler):
                 db["playlists"][pid] = {"name": name, "tracks": []}
                 save_db(db)
                 return self._json({"id": pid})
+            if p == "/api/import-playlist":
+                url_str = (body.get("url") or "").strip()
+                if not url_str.startswith(("http://", "https://")):
+                    return self._err("Lien invalide")
+                name, tracks = extract_playlist_url(url_str)
+                if not tracks:
+                    return self._err("Aucun titre trouvé dans ce lien")
+                db = load_db()
+                pid = f"pl{int(time.time() * 1000)}"
+                db["playlists"][pid] = {"name": name, "tracks": tracks}
+                save_db(db)
+                return self._json({"id": pid, "name": name, "count": len(tracks)})
             m = re.match(r"^/api/playlists/([A-Za-z0-9_-]+)/(add|remove|rename)$", p)
             if m:
                 pid, action = m.groups()
