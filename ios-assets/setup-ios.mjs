@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Génère et configure le projet Xcode iOS (Capacitor) pour Nghma :
+ * Génère et configure le projet Xcode iOS (Capacitor) pour Nghma v2.0 :
  * - Icône 1024x1024 sans canal alpha + Splash sombre
  * - UIBackgroundModes (audio) + UIUserInterfaceStyle (Dark) dans Info.plist
- * - AVAudioSession (.playback) + contrôles écran verrouillé dans AppDelegate.swift
+ * - AVAudioSession (.playback) + reprise après interruption + BackgroundTask dans AppDelegate.swift
  */
 import { execSync } from "node:child_process";
 import fs from "node:fs";
@@ -34,7 +34,7 @@ if (!plist.includes("<key>UIBackgroundModes</key>")) {
   console.log("✔ Info.plist configuré (Background Audio + Dark Mode)");
 }
 
-// 2. AppDelegate.swift : AVAudioSession (.playback) + Remote Control Events
+// 2. AppDelegate.swift : AVAudioSession (.playback) + Interruption Recovery + BackgroundTask
 const appDelegatePath = path.join(APP_DIR, "AppDelegate.swift");
 const appDelegateCode = `import UIKit
 import AVFoundation
@@ -44,17 +44,61 @@ import Capacitor
 class AppDelegate: UIResponder, UIApplicationDelegate {
 
     var window: UIWindow?
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        configureAudioSession()
+        application.beginReceivingRemoteControlEvents()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        return true
+    }
+
+    private func configureAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
-            application.beginReceivingRemoteControlEvents()
         } catch {
             print("AVAudioSession setup error: \\(error)")
         }
-        return true
+    }
+
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeVal) else {
+            return
+        }
+        if type == .ended {
+            configureAudioSession()
+        }
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        configureAudioSession()
+        if bgTask != .invalid {
+            application.endBackgroundTask(bgTask)
+        }
+        bgTask = application.beginBackgroundTask(withName: "NghmaAudioTransition") { [weak self] in
+            guard let self = self else { return }
+            if self.bgTask != .invalid {
+                application.endBackgroundTask(self.bgTask)
+                self.bgTask = .invalid
+            }
+        }
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        if bgTask != .invalid {
+            application.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+        configureAudioSession()
     }
 
     func application(_ application: UIApplication,
@@ -68,7 +112,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 `;
 fs.writeFileSync(appDelegatePath, appDelegateCode, "utf8");
-console.log("✔ AppDelegate.swift configuré (AVAudioSession .playback)");
+console.log("✔ AppDelegate.swift configuré (AVAudioSession + Interruption Recovery)");
 
 // 3. Icône 1024x1024 & Splash sombre
 const iconSrc = path.join(__dirname, "AppIcon-512@2x.png");
